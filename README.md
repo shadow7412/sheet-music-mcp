@@ -71,4 +71,4 @@ Run the tests with:
 python -m unittest discover -s tests -v
 ```
 
-For the Python server and engraving tests, install LilyPond and its `musicxml2ly` utility. The Docker image includes them. Set `SCORE_RENDER_TIMEOUT_SECONDS` if a large score needs longer than the default 90 seconds per engraving command.
+For the Python server and engraving tests, install LilyPond 2.26 or newer and its `musicxml2ly` utility. The Docker image uses Debian’s pinned LilyPond 2.24.1 with a build-time correction to its triad mapping: unpatched 2.24.x can render major and minor chords as power chords. The newer converter fixes this upstream. Set `SCORE_RENDER_TIMEOUT_SECONDS` if a large score needs longer than the default 90 seconds per engraving command.
