@@ -1,0 +1,264 @@
+"""Score operations and headless engraving through MCP."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+
+from defusedxml import ElementTree
+from mcp.server.fastmcp import FastMCP
+from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent, TextContent
+from music21 import converter, instrument, interval, key, meter, stream
+
+FORMAT_MIME = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "musicxml": "application/vnd.recordare.musicxml+xml",
+    "ly": "text/plain",
+    "mid": "audio/midi",
+}
+FontProfile = Literal["default", "serif", "sans"]
+FONT_PROFILES: dict[str, str] = {
+    "serif": "DejaVu Serif",
+    "sans": "Liberation Sans",
+}
+
+mcp = FastMCP(
+    "Sheet Music",
+    instructions="Accept MusicXML score text; return editable MusicXML and actual rendered file contents. "
+    "Inspect or transpose before rendering. Optical music recognition is not included.",
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
+    stateless_http=True,
+    json_response=True,
+)
+
+
+def parse_score(musicxml: str) -> stream.Score:
+    """Validate XML before parsing so entities and external references stay disabled."""
+    root = ElementTree.fromstring(musicxml, forbid_entities=True, forbid_external=True)
+    if root.tag != "score-partwise":
+        raise ValueError("Expected uncompressed partwise MusicXML (<score-partwise>).")
+    # Serialization drops DTD declarations; the parser sees only the validated tree.
+    clean = ElementTree.tostring(root, encoding="unicode")
+    score = converter.parseData(clean, format="musicxml")
+    if not isinstance(score, stream.Score) or not score.parts:
+        raise ValueError("The MusicXML does not contain a score with parts.")
+    return score
+
+
+def to_xml(score: stream.Score) -> str:
+    with TemporaryDirectory(prefix="score-") as tmp:
+        path = Path(tmp) / "score.musicxml"
+        score.write("musicxml", fp=path)
+        return path.read_text(encoding="utf-8")
+
+
+def _response(files: list[tuple[str, bytes, str]]) -> CallToolResult:
+    """Embed binary data instead of returning unreachable container file paths."""
+    contents = [TextContent(type="text", text="Files: " + ", ".join(name for name, _, _ in files))]
+    for name, data, mime in files:
+        encoded = base64.b64encode(data).decode("ascii")
+        digest = hashlib.sha256(data).hexdigest()
+        if mime == "image/png":
+            contents.append(ImageContent(type="image", data=encoded, mimeType=mime))
+        else:
+            contents.append(
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri=f"music://artifact/{digest}/{name}",
+                        mimeType=mime,
+                        blob=encoded,
+                    ),
+                )
+            )
+    return CallToolResult(content=contents)
+
+
+def _run(args: list[str], folder: Path) -> None:
+    # This prevents a malformed score from occupying a renderer indefinitely.
+    # Operators with unusually large scores can raise the deadline.
+    timeout = float(os.environ.get("SCORE_RENDER_TIMEOUT_SECONDS", "90"))
+    try:
+        result = subprocess.run(
+            args, cwd=folder, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Engraving timed out; try a shorter score or raise the renderer deadline.") from exc
+    except FileNotFoundError as exc:
+        raise ValueError(f"Missing engraver executable: {args[0]}") from exc
+    if result.returncode:
+        raise ValueError(f"{args[0]} failed: {result.stderr[-2000:]}")
+
+
+def _engraving_source(xml: str, folder: Path, font_profile: FontProfile = "default") -> Path:
+    # Never accept executable LilyPond/Scheme supplied by a caller.
+    root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
+    if root.tag != "score-partwise":
+        raise ValueError("Expected uncompressed partwise MusicXML.")
+    input_path = folder / "input.musicxml"
+    source = folder / "score.ly"
+    input_path.write_bytes(ElementTree.tostring(root, encoding="utf-8", xml_declaration=True))
+    _run(["musicxml2ly", "-o", source.name, input_path.name], folder)
+    if font_profile != "default":
+        family = FONT_PROFILES[font_profile]
+        # The value is chosen from a fixed installed-font table, not arbitrary Scheme.
+        style = '\\paper { #(define fonts (set-global-fonts #:roman "' + family + '" #:sans "' + family + '")) }\n'
+        text = source.read_text(encoding="utf-8")
+        # Place paper defaults before music blocks (after the version declaration).
+        lines = text.splitlines(keepends=True)
+        pos = next((i + 1 for i, line in enumerate(lines) if line.lstrip().startswith("\\version")), 0)
+        lines.insert(pos, style)
+        source.write_text("".join(lines), encoding="utf-8")
+    return source
+
+
+@mcp.tool()
+def render_score(
+    musicxml: str,
+    format: Literal["pdf", "png", "svg"] = "pdf",
+    font_profile: FontProfile = "default",
+) -> CallToolResult:
+    """Engrave a partwise MusicXML score with LilyPond. Returns PDF or all image pages.
+    font_profile controls text fonts; notation glyphs use Emmentaler. Use PNG for visual checking.
+    """
+    with TemporaryDirectory(prefix="engrave-") as tmp:
+        directory = Path(tmp)
+        source = _engraving_source(musicxml, directory, font_profile)
+        _run(["lilypond", "-dno-point-and-click", f"--{format}", "-o", "score", source.name], directory)
+        paths = sorted(directory.glob(f"score*.{format}"), key=lambda p: (
+            p.stem.count("-"), int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0, p.name
+        ))
+        if not paths:
+            raise ValueError("LilyPond returned successfully but emitted no score.")
+        return _response([(p.name, p.read_bytes(), FORMAT_MIME[format]) for p in paths])
+
+
+@mcp.tool()
+def transpose_score(
+    musicxml: str,
+    by_interval: str | int | None = None,
+    target_key: str | None = None,
+    source_key: str | None = None,
+    target_instrument: str | None = None,
+) -> str:
+    """Return transposed editable MusicXML. Set exactly one of by_interval (e.g. M2, P8, -2),
+    target_key (e.g. F# major; optional source_key), or target_instrument (e.g. Trumpet).
+    Instrument conversion preserves sounding pitch and writes the requested instrument's notation.
+    """
+    score = parse_score(musicxml)
+    if sum(x is not None for x in (by_interval, target_key, target_instrument)) != 1:
+        raise ValueError("Choose exactly one transposition method.")
+    if target_instrument is not None:
+        if len(score.parts) != 1:
+            raise ValueError("Extract one part before converting its instrument.")
+        sounding = score.toSoundingPitch(inPlace=False)
+        part = sounding.parts[0]
+        replacement = instrument.fromString(target_instrument)
+        if replacement is None:
+            raise ValueError("Unknown instrument.")
+        for existing in list(part.recurse().getElementsByClass(instrument.Instrument)):
+            existing.activeSite.remove(existing)
+        part.insert(0, replacement)
+        part.atSoundingPitch = True
+        sounding.atSoundingPitch = True
+        return to_xml(sounding.toWrittenPitch(inPlace=False))
+    if target_key is not None:
+        def parse_key(value: str) -> key.Key:
+            bits = value.replace("♭", "-").replace("♯", "#").split()
+            tonic = bits[0].replace("b", "-") if len(bits[0]) > 1 else bits[0]
+            mode = bits[1].lower() if len(bits) > 1 else None
+            return key.Key(tonic, mode)
+        old = parse_key(source_key) if source_key else None
+        if old is None:
+            signature = score.recurse().getElementsByClass(key.KeySignature).first()
+            if signature is None:
+                raise ValueError("Specify source_key when the score has no key signature.")
+            old = signature if isinstance(signature, key.Key) else signature.asKey()
+        new = parse_key(target_key)
+        if old.mode != new.mode:
+            raise ValueError("Transposition does not change major/minor mode; supply a matching target mode.")
+        by_interval = interval.Interval(old.tonic, new.tonic)
+    return to_xml(score.transpose(by_interval, inPlace=False))
+
+
+@mcp.tool()
+def extract_part(musicxml: str, part_index: int) -> str:
+    """Extract one part by zero-based index from inspect_score; return editable MusicXML."""
+    score = parse_score(musicxml)
+    if part_index < 0 or part_index >= len(score.parts):
+        raise ValueError("Invalid part index. Use inspect_score to list the available parts.")
+    result = stream.Score()
+    if score.metadata is not None:
+        result.insert(0, score.metadata)
+    # Copy so that the original score context does not leak into the excerpt.
+    import copy
+    result.insert(0, copy.deepcopy(score.parts[part_index]))
+    return to_xml(result)
+
+
+@mcp.tool()
+def inspect_score(musicxml: str) -> dict:
+    """List parts, written pitch ranges, key and meter changes, and bars with duration discrepancies.
+    Short pickup and intentionally incomplete bars are reported for review, not treated as invalid.
+    """
+    score = parse_score(musicxml)
+    parts = []
+    for i, part in enumerate(score.parts):
+        pitches = [p for event in part.recurse().notes for p in event.pitches]
+        measures = list(part.getElementsByClass(stream.Measure))
+        discrepancies = []
+        for m in measures:
+            ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
+            if ts is None:
+                continue
+            actual = m.highestTime
+            expected = ts.barDuration.quarterLength
+            if actual != expected:
+                discrepancies.append({
+                    "measure": str(m.numberWithSuffix()),
+                    "actual_quarters": str(actual),
+                    "expected_quarters": str(expected),
+                    "possible_pickup": bool(m.paddingLeft),
+                })
+        parts.append({
+            "index": i,
+            "name": part.partName or str(part.id),
+            "measure_count": len(measures),
+            "pitch_range": [min(pitches).nameWithOctave, max(pitches).nameWithOctave] if pitches else None,
+            "duration_discrepancies": discrepancies,
+            "time_signatures": [x.ratioString for x in part.recurse().getElementsByClass(meter.TimeSignature)],
+            "key_signatures": [x.sharps for x in part.recurse().getElementsByClass(key.KeySignature)],
+        })
+    return {"parts": parts, "rhythm_note": "Short bars can be deliberate pickups or endings."}
+
+
+@mcp.tool()
+def export_score(
+    musicxml: str, format: Literal["musicxml", "lilypond", "midi"] = "musicxml"
+) -> CallToolResult:
+    """Export editable MusicXML, LilyPond engraving source, or MIDI for practice/playback."""
+    score = parse_score(musicxml)
+    if format == "musicxml":
+        return _response([("score.musicxml", to_xml(score).encode(), FORMAT_MIME["musicxml"])])
+    with TemporaryDirectory(prefix="score-export-") as tmp:
+        directory = Path(tmp)
+        if format == "lilypond":
+            file = _engraving_source(musicxml, directory)
+            ext = "ly"
+        else:
+            file = directory / "score.mid"
+            # MIDI is in sounding pitch; music21 handles instrument transposition.
+            score.write("midi", fp=file)
+            ext = "mid"
+        return _response([(file.name, file.read_bytes(), FORMAT_MIME[ext])])
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")

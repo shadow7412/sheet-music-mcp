@@ -1,0 +1,54 @@
+"""Smoke test the public MCP HTTP endpoint (no external networking)."""
+import asyncio
+import base64
+import os
+import socket
+import subprocess
+import sys
+import unittest
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from test_score import fixture
+
+
+class TransportTest(unittest.TestCase):
+    def test_streamable_http(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [sys.executable, "server.py"],
+            env={**os.environ, "PORT": str(port)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        async def call():
+            # Poll readiness, bound by the test runner's startup deadline.
+            async with httpx.AsyncClient(trust_env=False) as client:
+                async with asyncio.timeout(20):
+                    while True:
+                        if proc.poll() is not None:
+                            raise RuntimeError("MCP server exited during startup")
+                        try:
+                            await client.get(f"http://127.0.0.1:{port}/mcp")
+                            break
+                        except httpx.ConnectError:
+                            await asyncio.sleep(0.1)
+                async with streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        names = {t.name for t in (await session.list_tools()).tools}
+                        self.assertIn("render_score", names)
+                        result = await session.call_tool("export_score", {"musicxml": fixture(), "format": "midi"})
+                        self.assertFalse(result.isError)
+                        self.assertTrue(base64.b64decode(result.content[1].resource.blob).startswith(b"MThd"))
+
+        try:
+            asyncio.run(call())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
