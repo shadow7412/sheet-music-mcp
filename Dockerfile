@@ -1,4 +1,5 @@
 FROM python:3.12-slim-bookworm
+LABEL org.opencontainers.image.source="https://github.com/shadow7412/sheet-music-mcp"
 RUN apt-get update && apt-get install -y --no-install-recommends lilypond fonts-dejavu-core fonts-liberation2 ghostscript \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
