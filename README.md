@@ -5,17 +5,16 @@ Transpose and engrave MusicXML without needing a desktop notation application. m
 ## Run
 
 ```sh
-docker build -t sheet-music-mcp .
 docker run --rm -p 127.0.0.1:8000:8000 --read-only \
   --tmpfs /tmp:rw,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges \
-  sheet-music-mcp
+  ghcr.io/shadow7412/sheet-music-mcp:latest
 ```
 
 The MCP endpoint is `http://localhost:8000/mcp` (Streamable HTTP). Add it to your MCP client or Agent Gateway as an HTTP target. In a Docker network the target can use the container name instead of localhost.
 
 The server has no built-in login. Keep it behind your authenticated gateway or on a trusted private network. Don't mount personal files or credentials into it.
 
-CI builds the container and tests it, including real engraving and an MCP client connection. A successful main build publishes `ghcr.io/shadow7412/sheet-music-mcp:latest`; version tags publish their own image tags. A private package requires GitHub registry credentials.
+CI builds and tests the image, then publishes it to [GitHub Container Registry](https://github.com/shadow7412/sheet-music-mcp/pkgs/container/sheet-music-mcp). No registry login is needed. For reproducible deployments, use the `sha-<commit>` tag or an image digest.
 
 ## Tools
 
@@ -39,13 +38,35 @@ The optional `font_profile` on `render_score` selects default LilyPond text font
 
 Photo recognition is not included. Transcribe or import the image into MusicXML first. This server does not accept arbitrary executable LilyPond source.
 
-## Development
+## Run locally
+
+Build the image from source:
+
+```sh
+git clone https://github.com/shadow7412/sheet-music-mcp.git
+cd sheet-music-mcp
+```
+
+```sh
+docker build -t sheet-music-mcp .
+docker run --rm -p 127.0.0.1:8000:8000 --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges \
+  sheet-music-mcp
+```
+
+Or run the Python server directly:
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
+python server.py
+```
+
+Run the tests with:
+
+```sh
 python -m unittest discover -s tests -v
 ```
 
-For engraving tests, install LilyPond and its `musicxml2ly` utility. The Docker build includes them. Set `SCORE_RENDER_TIMEOUT_SECONDS` if a large score needs longer than the default 90 seconds per engraving command.
+For the Python server and engraving tests, install LilyPond and its `musicxml2ly` utility. The Docker image includes them. Set `SCORE_RENDER_TIMEOUT_SECONDS` if a large score needs longer than the default 90 seconds per engraving command.
