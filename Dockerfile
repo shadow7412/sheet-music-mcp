@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN groupadd --gid 10001 score && useradd --uid 10001 --gid score --no-create-home score
 COPY server.py .
+COPY ui ./ui
 COPY tests ./tests
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp XDG_CACHE_HOME=/tmp/cache MPLCONFIGDIR=/tmp/mpl
 USER 10001:10001

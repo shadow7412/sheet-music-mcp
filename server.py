@@ -12,7 +12,7 @@ from typing import Literal
 from defusedxml import ElementTree
 from mcp.server.fastmcp import FastMCP
 from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent, TextContent
-from music21 import converter, instrument, interval, key, meter, stream
+from music21 import converter, harmony, instrument, interval, key, meter, stream
 
 FORMAT_MIME = {
     "pdf": "application/pdf",
@@ -22,6 +22,7 @@ FORMAT_MIME = {
     "ly": "text/plain",
     "mid": "audio/midi",
 }
+PREVIEW_URI = "ui://sheet-music/preview-v1.html"
 FontProfile = Literal["default", "serif", "sans"]
 FONT_PROFILES: dict[str, str] = {
     "serif": "DejaVu Serif",
@@ -37,6 +38,16 @@ mcp = FastMCP(
     stateless_http=True,
     json_response=True,
 )
+
+
+@mcp.resource(
+    PREVIEW_URI,
+    name="Sheet music preview",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}},
+)
+def preview_widget() -> str:
+    return (Path(__file__).parent / "ui" / "score.html").read_text(encoding="utf-8")
 
 
 def parse_score(musicxml: str) -> stream.Score:
@@ -119,25 +130,52 @@ def _engraving_source(xml: str, folder: Path, font_profile: FontProfile = "defau
     return source
 
 
-@mcp.tool()
+@mcp.tool(meta={
+    "ui": {"resourceUri": PREVIEW_URI},
+    "openai/outputTemplate": PREVIEW_URI,
+    "openai/toolInvocation/invoking": "Engraving score…",
+    "openai/toolInvocation/invoked": "Score ready",
+})
 def render_score(
     musicxml: str,
     format: Literal["pdf", "png", "svg"] = "pdf",
     font_profile: FontProfile = "default",
 ) -> CallToolResult:
-    """Engrave a partwise MusicXML score with LilyPond. Returns PDF or all image pages.
+    """Engrave a partwise MusicXML score with LilyPond. Displays score pages inline in MCP Apps hosts.
+    Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
     font_profile controls text fonts; notation glyphs use Emmentaler. Use PNG for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:
         directory = Path(tmp)
         source = _engraving_source(musicxml, directory, font_profile)
         _run(["lilypond", "-dno-point-and-click", f"--{format}", "-o", "score", source.name], directory)
-        paths = sorted(directory.glob(f"score*.{format}"), key=lambda p: (
-            p.stem.count("-"), int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0, p.name
-        ))
+        def pages(ext: str) -> list[Path]:
+            return sorted(directory.glob(f"score*.{ext}"), key=lambda p: (
+                p.stem.count("-"), int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0, p.name
+            ))
+        paths = pages(format)
         if not paths:
             raise ValueError("LilyPond returned successfully but emitted no score.")
-        return _response([(p.name, p.read_bytes(), FORMAT_MIME[format]) for p in paths])
+        originals = [(p.name, p.read_bytes(), FORMAT_MIME[format]) for p in paths]
+        if format == "png":
+            previews = originals
+        else:
+            # Rasterize the same engraving for display, keeping PDF/SVG as the download.
+            _run(["lilypond", "-dno-point-and-click", "--png", "-o", "score", source.name], directory)
+            previews = [(p.name, p.read_bytes(), FORMAT_MIME["png"]) for p in pages("png")]
+            if not previews:
+                raise ValueError("LilyPond returned successfully but emitted no preview.")
+        result = _response(originals)
+        def widget_file(file: tuple[str, bytes, str]) -> dict[str, str]:
+            name, data, mime = file
+            return {"name": name, "data": base64.b64encode(data).decode("ascii"), "mimeType": mime}
+        result.meta = {"scorePreview": {
+            "pages": [widget_file(f) for f in previews] if format != "png" else None,
+            "files": [widget_file(f) for f in originals],
+        }}
+        result.structuredContent = {"format": format, "pageCount": len(previews),
+                                    "files": [name for name, _, _ in originals]}
+        return result
 
 
 @mcp.tool()
@@ -211,7 +249,7 @@ def inspect_score(musicxml: str) -> dict:
     score = parse_score(musicxml)
     parts = []
     for i, part in enumerate(score.parts):
-        pitches = [p for event in part.recurse().notes for p in event.pitches]
+        pitches = [p for event in part.recurse().notes if not isinstance(event, harmony.Harmony) for p in event.pitches]
         measures = list(part.getElementsByClass(stream.Measure))
         discrepancies = []
         for m in measures:
@@ -222,7 +260,7 @@ def inspect_score(musicxml: str) -> dict:
             expected = ts.barDuration.quarterLength
             if actual != expected:
                 discrepancies.append({
-                    "measure": str(m.numberWithSuffix()),
+                    "measure": str(m.measureNumberWithSuffix()),
                     "actual_quarters": str(actual),
                     "expected_quarters": str(expected),
                     "possible_pickup": bool(m.paddingLeft),

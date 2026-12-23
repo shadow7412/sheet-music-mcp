@@ -41,8 +41,15 @@ class TransportTest(unittest.TestCase):
                 async with streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=client) as (read, write, _):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
-                        names = {t.name for t in (await session.list_tools()).tools}
-                        self.assertIn("render_score", names)
+                        tools = {t.name: t for t in (await session.list_tools()).tools}
+                        self.assertIn("render_score", tools)
+                        uri = tools["render_score"].meta["ui"]["resourceUri"]
+                        resources = await session.list_resources()
+                        resource = next(r for r in resources.resources if str(r.uri) == uri)
+                        self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
+                        bundle = (await session.read_resource(uri)).contents[0]
+                        self.assertIn("ui/notifications/tool-result", bundle.text)
+                        self.assertIn("data:image/png;base64,", bundle.text)
                         result = await session.call_tool("export_score", {"musicxml": fixture(), "format": "midi"})
                         self.assertFalse(result.isError)
                         self.assertTrue(base64.b64decode(result.content[1].resource.blob).startswith(b"MThd"))
