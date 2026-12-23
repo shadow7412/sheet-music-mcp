@@ -43,6 +43,24 @@ class ScoreTest(unittest.TestCase):
         self.assertFalse(data["parts"][0]["duration_discrepancies"])
         self.assertEqual(pitches(server.extract_part(self.xml, 1)), ["G4", "A4", "B4", "C5"])
 
+    def test_inspect_short_bars_and_harmony(self):
+        xml = """<score-partwise version="4.0">
+            <part-list><score-part id="P1"><part-name>Melody</part-name></score-part></part-list>
+            <part id="P1">
+              <measure number="0" implicit="yes">
+                <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+                <harmony><root><root-step>C</root-step></root><kind>major</kind></harmony>
+                <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>
+              </measure>
+              <measure number="1">
+                <note><pitch><step>E</step><octave>5</octave></pitch><duration>3</duration><type>half</type><dot/></note>
+              </measure>
+            </part></score-partwise>"""
+        data = server.inspect_score(xml)["parts"][0]
+        self.assertEqual(data["pitch_range"], ["G4", "E5"])
+        self.assertEqual([d["measure"] for d in data["duration_discrepancies"]], ["0", "1"])
+        self.assertTrue(data["duration_discrepancies"][0]["possible_pickup"])
+
     def test_transpose_octave_and_key(self):
         single = server.extract_part(self.xml, 0)
         self.assertEqual(pitches(server.transpose_score(single, by_interval="P8")), ["C5", "D5", "E5", "F5"])
@@ -84,8 +102,13 @@ class EngravingTest(unittest.TestCase):
             with self.subTest(profile=profile):
                 result = server.render_score(xml, "pdf", profile)
                 self.assertTrue(base64.b64decode(result.content[1].resource.blob).startswith(b"%PDF"))
+                widget = result.meta["scorePreview"]
+                self.assertEqual(widget["files"][0]["data"], result.content[1].resource.blob)
+                self.assertEqual(result.structuredContent["pageCount"], len(widget["pages"]))
+                self.assertTrue(base64.b64decode(widget["pages"][0]["data"]).startswith(b"\x89PNG"))
         png = server.render_score(xml, "png")
         self.assertTrue(base64.b64decode(png.content[1].data).startswith(b"\x89PNG"))
+        self.assertEqual(png.meta["scorePreview"]["files"][0]["data"], png.content[1].data)
         svg = server.render_score(xml, "svg")
         self.assertIn(b"<svg", base64.b64decode(svg.content[1].resource.blob))
         src = server.export_score(xml, "lilypond")

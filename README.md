@@ -34,6 +34,8 @@ A typical sequence:
 2. Call `transpose_score` with `by_interval: "P8"` for an octave up, or `target_instrument: "Trumpet"` (one part, preserves sounding pitch).
 3. Pass the returned MusicXML into `render_score` with `format: "pdf"`.
 
+MCP Apps-compatible clients can display every engraved page inline, with buttons to download the requested files. Clients without UI support still receive the original MCP file content.
+
 The optional `font_profile` on `render_score` selects default LilyPond text fonts, DejaVu Serif (`serif`) or Liberation Sans (`sans`). Notation glyphs currently use Emmentaler in every profile. Additional music fonts can be compared later.
 
 Photo recognition is not included. Transcribe or import the image into MusicXML first. This server does not accept arbitrary executable LilyPond source.

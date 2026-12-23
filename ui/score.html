@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sheet music</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+  body { margin: 0; }
+  #score { display: grid; gap: 10px; padding: 8px; }
+  #pages { display: grid; gap: 10px; }
+  figure { margin: 0; }
+  img { display: block; max-width: 100%; width: 100%; height: auto; background: white; border-radius: 6px; }
+  figcaption, #status { opacity: .75; padding-top: 4px; }
+  #files { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { font: inherit; border: 1px solid currentColor; border-radius: 8px; color: inherit; background: transparent; padding: 7px 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<main id="score" aria-label="Sheet music">
+  <div id="status" role="status">Waiting for the score…</div>
+  <div id="pages"></div>
+  <div id="files"></div>
+</main>
+<script>
+(() => {
+  const pages = document.getElementById("pages");
+  const files = document.getElementById("files");
+  const status = document.getElementById("status");
+  const score = document.getElementById("score");
+  const formats = new Set(["application/pdf", "image/png", "image/svg+xml"]);
+  let ready = false;
+  let lastResult = null;
+  const notify = (method, params) => parent.postMessage({jsonrpc: "2.0", method, params}, "*");
+  function sizeChanged() {
+    if (ready) notify("ui/notifications/size-changed", {height: Math.ceil(score.getBoundingClientRect().height)});
+    window.openai?.notifyIntrinsicHeight?.(Math.ceil(score.getBoundingClientRect().height));
+  }
+  function decode(file) {
+    return Uint8Array.from(atob(file.data), value => value.charCodeAt(0));
+  }
+  function download(file) {
+    const url = URL.createObjectURL(new Blob([decode(file)], {type: file.mimeType}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = file.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    // Keep the URL until the browser has had time to consume the download.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function validFile(file) {
+    return file && typeof file.name === "string" && formats.has(file.mimeType)
+      && typeof file.data === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(file.data);
+  }
+  function render(result) {
+    const payload = result?._meta?.scorePreview;
+    if (!payload || payload === lastResult) return;
+    lastResult = payload;
+    pages.replaceChildren();
+    files.replaceChildren();
+    const downloads = Array.isArray(payload.files) ? payload.files.filter(validFile) : [];
+    const images = (Array.isArray(payload.pages) ? payload.pages : downloads)
+      .filter(f => validFile(f) && f.mimeType === "image/png");
+    for (const [index, page] of images.entries()) {
+      const figure = document.createElement("figure");
+      const img = document.createElement("img");
+      img.src = "data:image/png;base64," + page.data;
+      img.alt = "Sheet music, page " + (index + 1) + " of " + images.length;
+      img.addEventListener("load", sizeChanged);
+      figure.append(img);
+      if (images.length > 1) {
+        const caption = document.createElement("figcaption");
+        caption.textContent = "Page " + (index + 1) + " of " + images.length;
+        figure.append(caption);
+      }
+      pages.append(figure);
+    }
+    for (const file of downloads) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Download " + file.name;
+      button.addEventListener("click", () => {
+        try { download(file); } catch { status.textContent = "Could not download this file."; }
+      });
+      files.append(button);
+    }
+    status.textContent = images.length ? "" : "No image preview was returned.";
+    status.hidden = images.length > 0;
+    sizeChanged();
+  }
+  function legacyResult() {
+    const meta = window.openai?.toolResponseMetadata;
+    render(meta?.mcp_tool_result || meta?.call_tool_result || meta);
+  }
+  window.addEventListener("openai:set_globals", () => legacyResult());
+  window.addEventListener("message", event => {
+    if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+    const message = event.data;
+    if (message.id === 1 && message.result) {
+      ready = true;
+      notify("ui/notifications/initialized", {});
+      sizeChanged();
+    }
+    if (message.method === "ui/notifications/tool-result") render(message.params);
+    if (message.method === "ui/resource-teardown" && message.id !== undefined) {
+      parent.postMessage({jsonrpc: "2.0", id: message.id, result: {}}, "*");
+    }
+  });
+  new ResizeObserver(sizeChanged).observe(score);
+  legacyResult();
+  parent.postMessage({jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {
+    protocolVersion: "2026-01-26", appInfo: {name: "Sheet Music", version: "1.0.0"}, appCapabilities: {}
+  }}, "*");
+})();
+</script>
+</body>
+</html>
