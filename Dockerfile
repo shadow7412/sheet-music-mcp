@@ -1,7 +1,10 @@
 FROM python:3.12-slim-bookworm
 LABEL org.opencontainers.image.source="https://github.com/shadow7412/sheet-music-mcp"
-RUN apt-get update && apt-get install -y --no-install-recommends lilypond fonts-dejavu-core fonts-liberation2 ghostscript \
+RUN apt-get update && apt-get install -y --no-install-recommends lilypond=2.24.1-2 fonts-dejavu-core fonts-liberation2 ghostscript \
     && rm -rf /var/lib/apt/lists/*
+COPY build/patch_musicxml2ly.py /tmp/patch_musicxml2ly.py
+RUN python /tmp/patch_musicxml2ly.py /usr/bin/musicxml2ly /usr/bin/musicxml2ly \
+    && rm /tmp/patch_musicxml2ly.py
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
