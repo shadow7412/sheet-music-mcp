@@ -2,12 +2,15 @@
 import asyncio
 import base64
 import os
+import shutil
+from io import BytesIO
 import socket
 import subprocess
 import sys
 import unittest
 
 import httpx
+from PIL import Image
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from test_score import fixture
@@ -21,7 +24,7 @@ class TransportTest(unittest.TestCase):
 
         proc = subprocess.Popen(
             [sys.executable, "server.py"],
-            env={**os.environ, "PORT": str(port)},
+            env={**os.environ, "PORT": str(port), "SCORE_PNG_DPI": "240"},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -53,6 +56,24 @@ class TransportTest(unittest.TestCase):
                         result = await session.call_tool("export_score", {"musicxml": fixture(), "format": "midi"})
                         self.assertFalse(result.isError)
                         self.assertTrue(base64.b64decode(result.content[1].resource.blob).startswith(b"MThd"))
+                        # Verify the actual wire response, including the widget
+                        # metadata consumed verbatim by the browser image.
+                        if shutil.which("lilypond") and shutil.which("musicxml2ly"):
+                            for format in ("png", "pdf"):
+                                result = await session.call_tool(
+                                    "render_score", {"musicxml": fixture(), "format": format}
+                                )
+                                self.assertFalse(result.isError)
+                                preview = result.meta["scorePreview"]
+                                image_file = (preview["pages"] or preview["files"])[0]
+                                image = Image.open(BytesIO(base64.b64decode(image_file["data"])))
+                                self.assertEqual(image.size, (1984, 2806))
+                                image.verify()
+                                if format == "png":
+                                    self.assertEqual(result.content[1].data, image_file["data"])
+                                else:
+                                    self.assertEqual(result.content[1].resource.blob, preview["files"][0]["data"])
+
 
         try:
             asyncio.run(call())

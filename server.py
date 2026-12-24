@@ -210,6 +210,19 @@ def _instrument_indent_style(root) -> str:
     )
 
 
+def _png_resolution() -> str:
+    # The same density serves downloaded PNGs and inline previews of vector
+    # files. Allow operators to trade payload size for pixel density.
+    raw = os.environ.get("SCORE_PNG_DPI", "240")
+    try:
+        dpi = int(raw)
+        if dpi <= 0:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("SCORE_PNG_DPI must be a positive integer.") from exc
+    return f"-dresolution={dpi}"
+
+
 def _engraving_source(
     xml: str,
     folder: Path,
@@ -277,12 +290,14 @@ def render_score(
     Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
     font_profile selects text fonts for chords and lyrics (default DejaVu Serif).
     music_font selects notation glyphs (default Profondo; Emmentaler remains selectable).
-    Use PNG for visual checking.
+    PNG and inline raster previews default to 240 DPI for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:
         directory = Path(tmp)
         source = _engraving_source(musicxml, directory, font_profile, music_font)
-        _run(["lilypond", "-dno-point-and-click", f"--{format}", "-o", "score", source.name], directory)
+        png_resolution = _png_resolution()
+        raster_args = [png_resolution] if format == "png" else []
+        _run(["lilypond", "-dno-point-and-click", *raster_args, f"--{format}", "-o", "score", source.name], directory)
         def pages(ext: str) -> list[Path]:
             return sorted(directory.glob(f"score*.{ext}"), key=lambda p: (
                 p.stem.count("-"), int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0, p.name
@@ -295,7 +310,7 @@ def render_score(
             previews = originals
         else:
             # Rasterize the same engraving for display, keeping PDF/SVG as the download.
-            _run(["lilypond", "-dno-point-and-click", "--png", "-o", "score", source.name], directory)
+            _run(["lilypond", "-dno-point-and-click", png_resolution, "--png", "-o", "score", source.name], directory)
             previews = [(p.name, p.read_bytes(), FORMAT_MIME["png"]) for p in pages("png")]
             if not previews:
                 raise ValueError("LilyPond returned successfully but emitted no preview.")
