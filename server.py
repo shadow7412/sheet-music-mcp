@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -114,6 +116,100 @@ def _run(args: list[str], folder: Path) -> None:
         raise ValueError(f"{args[0]} failed: {result.stderr[-2000:]}")
 
 
+def _instrument_indent_style(root) -> str:
+    """Reserve space for printed names using LilyPond's own font metrics."""
+    def name(node, tag):
+        display = node.find(tag + "-display")
+        if display is not None:
+            return " ".join(item.text or "" for item in display.findall("display-text"))
+        return node.findtext(tag, "")
+
+    long_names = []
+    short_names = []
+    for node in root.findall("./part-list/score-part"):
+        full = name(node, "part-name")
+        if full != "MusicXML Part":
+            long_names.append(full)
+        short_names.append(name(node, "part-abbreviation"))
+    for node in root.findall("./part-list/part-group"):
+        long_names.append(name(node, "group-name"))
+        short_names.append(name(node, "group-abbreviation"))
+    for node in root.findall("./part/measure/print"):
+        long_names.append(name(node, "part-name"))
+        short_names.append(name(node, "part-abbreviation"))
+
+    def positive(value, default=0.0):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) and number > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    scaling = (positive(root.findtext("./defaults/scaling/millimeters"), 7.0)
+               / positive(root.findtext("./defaults/scaling/tenths"), 40.0))
+    margin_path = "system-layout/system-margins/left-margin"
+    default_indent = positive(root.findtext("./defaults/" + margin_path))
+    first_indent = later_indent = default_indent
+    for part in root.findall("part"):
+        for index, measure in enumerate(part.findall("measure")):
+            for item in measure.findall("print"):
+                value = positive(item.findtext(margin_path))
+                if index == 0:
+                    first_indent = max(first_indent, value)
+                else:
+                    later_indent = max(later_indent, value)
+
+    def scheme_names(names):
+        # MusicXML is data, never executable Scheme; quote each independently.
+        lines = sorted({line for label in names for line in label.splitlines() if line.strip()})
+        return "'(" + " ".join(json.dumps(line, ensure_ascii=False) for line in lines) + ")"
+
+    return (
+        "#(define score-long-names " + scheme_names(long_names) + ")\n"
+        "#(define score-short-names " + scheme_names(short_names) + ")\n"
+        f"#(define score-first-imported-indent {first_indent * scaling})\n"
+        f"#(define score-later-imported-indent {later_indent * scaling})\n"
+        + r"""
+#(define score-paper (ly:parser-lookup '$defaultpaper))
+#(define (score-number symbol fallback)
+   (let ((value (ly:output-def-lookup score-paper symbol fallback)))
+     (if (number? value) value fallback)))
+#(define score-text-props (ly:output-def-lookup score-paper 'text-font-defaults))
+#(define score-scale (score-number 'output-scale 1))
+#(define (score-label-width text)
+   (interval-length
+     (ly:stencil-extent
+       (ly:text-interface::interpret-markup score-paper (list score-text-props) text) X)))
+#(define (score-label-indent names)
+   (if (null? names) 0
+       ;; InstrumentName.padding is .3 staff spaces; allow one further space
+       ;; for a system delimiter and rounding near the printable boundary.
+       (* score-scale (+ 1.3 (apply max (map score-label-width names))))))
+#(define score-left-default (score-number 'left-margin-default 10))
+#(define score-right-default (score-number 'right-margin-default 10))
+#(define score-page-width (score-number 'paper-width 210))
+#(define score-left (score-number 'left-margin score-left-default))
+#(define score-right (score-number 'right-margin score-right-default))
+#(define score-line-width (score-number 'line-width (- score-page-width score-left score-right)))
+% Imported margins can be extremely small. Reserve standard margin room
+% inside the line, including on later systems (e.g. for bar numbers).
+#(define score-margin-extra (max 0 (- score-left-default score-left)))
+#(define score-first-indent
+   (max (score-number 'indent 0) score-first-imported-indent
+        (+ score-margin-extra (score-label-indent score-long-names))))
+#(define score-later-indent
+   (max (score-number 'short-indent 0) score-later-imported-indent
+        (+ score-margin-extra (score-label-indent score-short-names))))
+#(if (>= (max score-first-indent score-later-indent) score-line-width)
+     (ly:error "Instrument label or imported indent leaves no room for music. Use shorter labels or a wider page."))
+\paper {
+  indent = #score-first-indent
+  short-indent = #score-later-indent
+}
+"""
+    )
+
+
 def _engraving_source(
     xml: str,
     folder: Path,
@@ -152,6 +248,7 @@ def _engraving_source(
         '\\paper { #(define fonts (set-global-fonts '
         f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}")) }}\n'
     )
+    style += _instrument_indent_style(root)
     # musicxml2ly may emit set-global-staff-size after its version line,
     # resetting a font tree applied there. Apply the override after those
     # declarations and immediately before the generated score instead.
