@@ -83,3 +83,9 @@ python build/install_profondo.py /path/to/lilypond/share/lilypond/VERSION/fonts 
 ```
 
 Use a writable local LilyPond installation. This includes OTF, SVG and WOFF files; if you prefer the stock notation font, set `SCORE_MUSIC_FONT=emmentaler` instead. A missing Profondo font produces an explicit engraving error, not a silent substitution.
+
+Instrument and staff-group labels are measured with the selected engraving
+font before layout. The renderer reserves sufficient space for the first
+system's full names and later systems' abbreviations, while retaining wider
+MusicXML system indents. If a label leaves no room for the music, use a
+shorter label or a wider page rather than clipping it.
