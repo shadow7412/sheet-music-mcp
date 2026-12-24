@@ -223,11 +223,69 @@ def _png_resolution() -> str:
     return f"-dresolution={dpi}"
 
 
+def _uses_standard_staff_size(root) -> bool:
+    scaling = root.find("./defaults/scaling")
+    if scaling is None:
+        return True
+    try:
+        # MusicXML's conventional 7 mm per forty tenths corresponds to
+        # LilyPond's 20pt default. Preserve any non-standard source size.
+        ratio = float(scaling.findtext("millimeters")) / float(scaling.findtext("tenths"))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return False
+    return math.isclose(ratio, 7 / 40, rel_tol=1e-9)
+
+
+def _apply_engraving_defaults(lines: list[str], root, staff_size: float | None) -> None:
+    # Put the tagline setting first in the converter's header, so any
+    # explicitly supplied tagline later in that header takes precedence.
+    # Existing copyright, credits and other fields stay untouched.
+    header = next((i for i, line in enumerate(lines) if line.lstrip().startswith("\\header {")), None)
+    if header is not None:
+        lines.insert(header + 1, "    tagline = ##f\n")
+    else:
+        lines.insert(1, "\\header { tagline = ##f }\n")
+    if staff_size is not None or not _uses_standard_staff_size(root):
+        return
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("#(set-global-staff-size "):
+            lines[i] = "#(set-global-staff-size 22)\n"
+            return
+    # If the XML had no scaling the converter may omit the staff-size
+    # declaration entirely. Set it before paper/layout and font selection.
+    first_layout = next((i for i, line in enumerate(lines)
+                         if line.lstrip().startswith(("\\paper {", "\\layout {", "\\score {"))), len(lines))
+    lines.insert(first_layout, "#(set-global-staff-size 22)\n")
+
+
+def _explicit_staff_size_style(staff_size: float | None) -> str:
+    if staff_size is None:
+        return ""
+    if not math.isfinite(staff_size) or staff_size <= 0:
+        raise ValueError("staff_size must be a finite positive number of points.")
+    # The converter has already declared paper dimensions and margins.
+    # Check the actual printable page before requesting a larger font tree.
+    return f"""
+#(let* ((paper (ly:parser-lookup '$defaultpaper))
+        (numeric (lambda (name fallback)
+                   (let ((value (ly:output-def-lookup paper name fallback)))
+                     (if (number? value) value fallback))))
+        (available (- (numeric 'paper-height 297)
+                      (numeric 'top-margin (numeric 'top-margin-default 0))
+                      (numeric 'bottom-margin (numeric 'bottom-margin-default 0))))
+        (height (* {staff_size!r} (numeric 'pt (/ 25.4 72.27)))))
+   (if (>= height available)
+       (ly:error "Requested staff size leaves no room for music on the page.")
+       (set-global-staff-size {staff_size!r})))
+"""
+
+
 def _engraving_source(
     xml: str,
     folder: Path,
     font_profile: FontProfile = "default",
     music_font: MusicFont = "default",
+    staff_size: float | None = None,
 ) -> Path:
     # Never accept executable LilyPond/Scheme supplied by a caller.
     root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
@@ -243,7 +301,7 @@ def _engraving_source(
     _run(["musicxml2ly", "-o", source.name, input_path.name], folder)
 
     # These values come from fixed tables, not executable user input.
-    style = ""
+    style = _explicit_staff_size_style(staff_size)
     if selected == "profondo":
         # A missing notation font should fail explicitly rather than render
         # a different face. Each optical design size must be installed.
@@ -259,13 +317,16 @@ def _engraving_source(
 """
     style += (
         '\\paper { #(define fonts (set-global-fonts '
-        f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}")) }}\n'
+        f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}" '
+        "#:factor (/ (ly:output-def-lookup (ly:parser-lookup '$defaultpaper) 'staff-height) "
+        "(* 20 pt)))) }\n"
     )
     style += _instrument_indent_style(root)
     # musicxml2ly may emit set-global-staff-size after its version line,
     # resetting a font tree applied there. Apply the override after those
     # declarations and immediately before the generated score instead.
     lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    _apply_engraving_defaults(lines, root, staff_size)
     pos = next((i for i, line in enumerate(lines) if line.lstrip().startswith("\\score {")), None)
     if pos is None:
         raise ValueError("Cannot locate the generated LilyPond score for font selection.")
@@ -285,16 +346,19 @@ def render_score(
     format: Literal["pdf", "png", "svg"] = "pdf",
     font_profile: FontProfile = "default",
     music_font: MusicFont = "default",
+    staff_size: float | None = None,
 ) -> CallToolResult:
     """Engrave a partwise MusicXML score with LilyPond. Displays score pages inline in MCP Apps hosts.
     Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
     font_profile selects text fonts for chords and lyrics (default DejaVu Serif).
     music_font selects notation glyphs (default Profondo; Emmentaler remains selectable).
+    staff_size optionally overrides engraving staff height in points (22 by default,
+    or the source's nonstandard MusicXML scaling when omitted).
     PNG and inline raster previews default to 240 DPI for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:
         directory = Path(tmp)
-        source = _engraving_source(musicxml, directory, font_profile, music_font)
+        source = _engraving_source(musicxml, directory, font_profile, music_font, staff_size)
         png_resolution = _png_resolution()
         raster_args = [png_resolution] if format == "png" else []
         _run(["lilypond", "-dno-point-and-click", *raster_args, f"--{format}", "-o", "score", source.name], directory)

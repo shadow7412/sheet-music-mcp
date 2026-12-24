@@ -101,7 +101,7 @@ class LabelLayoutTest(unittest.TestCase):
         result = server.render_score(xml(root), "svg")
         svg = ET.fromstring(base64.b64decode(result.content[1].resource.blob))
         # Staff lines begin after the imported 52.5 mm indentation.
-        # SVG coordinates are in staff spaces (7 mm / 4).
+        # SVG coordinates are in staff spaces; convert to physical mm.
         ns = "{http://www.w3.org/2000/svg}"
         starts = []
         for group in svg.iter(ns + "g"):
@@ -111,7 +111,9 @@ class LabelLayoutTest(unittest.TestCase):
                     if match:
                         starts.append(float(match[1]) + float(line.get("x1", 0)))
         self.assertTrue(starts)
-        self.assertGreaterEqual(min(starts), 30.0)
+        page_mm = float(svg.attrib["width"].removesuffix("mm"))
+        units = float(svg.attrib["viewBox"].split()[2])
+        self.assertGreaterEqual(min(starts) * page_mm / units, 52.5)
 
     def test_unfit_name_fails_instead_of_clipping(self):
         root = ET.fromstring(chord_fixture())
