@@ -89,3 +89,7 @@ font before layout. The renderer reserves sufficient space for the first
 system's full names and later systems' abbreviations, while retaining wider
 MusicXML system indents. If a label leaves no room for the music, use a
 shorter label or a wider page rather than clipping it.
+PNG downloads and inline previews of PDF/SVG are rendered directly at 240 DPI
+(about 1984 × 2806 pixels on A4). The PDF/SVG downloads remain vector files.
+Set `SCORE_PNG_DPI` to a positive integer to trade raster detail against
+image payload size without changing the music or page layout.
