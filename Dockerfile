@@ -5,6 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends lilypond=2.24.1
 COPY build/patch_musicxml2ly.py /tmp/patch_musicxml2ly.py
 RUN python /tmp/patch_musicxml2ly.py /usr/bin/musicxml2ly /usr/bin/musicxml2ly \
     && rm /tmp/patch_musicxml2ly.py
+COPY build/install_profondo.py build/profondo.sha256 /tmp/
+RUN python /tmp/install_profondo.py /usr/share/lilypond/2.24.1/fonts /usr/share/doc/sheet-music-mcp/profondo \
+    && rm /tmp/install_profondo.py /tmp/profondo.sha256
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

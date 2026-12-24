@@ -36,7 +36,9 @@ A typical sequence:
 
 MCP Apps-compatible clients can display every engraved page inline, with buttons to download the requested files. Clients without UI support still receive the original MCP file content.
 
-The optional `font_profile` on `render_score` selects default LilyPond text fonts, DejaVu Serif (`serif`) or Liberation Sans (`sans`). Notation glyphs currently use Emmentaler in every profile. Additional music fonts can be compared later.
+The default notation face is **Profondo** with **DejaVu Serif** for both chords and lyrics. On `render_score`, `music_font: "emmentaler"` selects LilyPond's original notation; `font_profile: "sans"` selects Liberation Sans, `"serif"` selects DejaVu Serif, and `"classic"` restores the previous mixed C059/Nimbus Sans text style. The operator can set `SCORE_MUSIC_FONT=emmentaler` to change the notation default.
+
+Profondo is Abraham Lee's 2014 adaptation of Steinberg's Bravura for LilyPond, licensed under the SIL Open Font License 1.1. The image installs the original font files and braces from [the pinned upstream revision](https://github.com/OpenLilyPondFonts/profondo/tree/8cfb668d16baaae167e634006b3c621db8f299c6), checks each SHA-256 against `build/profondo.sha256`, and preserves OFL.txt and FONTLOG.md in `/usr/share/doc/sheet-music-mcp/profondo/`. No font modifications are made.
 
 Photo recognition is not included. Transcribe or import the image into MusicXML first. This server does not accept arbitrary executable LilyPond source.
 
@@ -72,3 +74,18 @@ python -m unittest discover -s tests -v
 ```
 
 For the Python server and engraving tests, install LilyPond 2.26 or newer and its `musicxml2ly` utility. The Docker image uses Debian’s pinned LilyPond 2.24.1 with a build-time correction to its triad mapping: unpatched 2.24.x can render major and minor chords as power chords. The newer converter fixes this upstream. Set `SCORE_RENDER_TIMEOUT_SECONDS` if a large score needs longer than the default 90 seconds per engraving command.
+
+
+For a direct Python installation, install Profondo in your LilyPond music-font directory with:
+
+```sh
+python build/install_profondo.py /path/to/lilypond/share/lilypond/VERSION/fonts /path/to/font-notices/profondo
+```
+
+Use a writable local LilyPond installation. This includes OTF, SVG and WOFF files; if you prefer the stock notation font, set `SCORE_MUSIC_FONT=emmentaler` instead. A missing Profondo font produces an explicit engraving error, not a silent substitution.
+
+Instrument and staff-group labels are measured with the selected engraving
+font before layout. The renderer reserves sufficient space for the first
+system's full names and later systems' abbreviations, while retaining wider
+MusicXML system indents. If a label leaves no room for the music, use a
+shorter label or a wider page rather than clipping it.

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -23,11 +25,17 @@ FORMAT_MIME = {
     "mid": "audio/midi",
 }
 PREVIEW_URI = "ui://sheet-music/preview-v1.html"
-FontProfile = Literal["default", "serif", "sans"]
-FONT_PROFILES: dict[str, str] = {
-    "serif": "DejaVu Serif",
-    "sans": "Liberation Sans",
+FontProfile = Literal["default", "serif", "sans", "classic"]
+MusicFont = Literal["default", "emmentaler", "profondo"]
+# Roman is used for lyrics, sans for chord symbols. Keep the previous
+# mixed default as an explicit choice.
+FONT_PROFILES: dict[str, tuple[str, str]] = {
+    "default": ("DejaVu Serif", "DejaVu Serif"),
+    "serif": ("DejaVu Serif", "DejaVu Serif"),
+    "sans": ("Liberation Sans", "Liberation Sans"),
+    "classic": ("C059", "Nimbus Sans"),
 }
+MUSIC_FONTS = frozenset(("emmentaler", "profondo"))
 
 mcp = FastMCP(
     "Sheet Music",
@@ -108,25 +116,148 @@ def _run(args: list[str], folder: Path) -> None:
         raise ValueError(f"{args[0]} failed: {result.stderr[-2000:]}")
 
 
-def _engraving_source(xml: str, folder: Path, font_profile: FontProfile = "default") -> Path:
+def _instrument_indent_style(root) -> str:
+    """Reserve space for printed names using LilyPond's own font metrics."""
+    def name(node, tag):
+        display = node.find(tag + "-display")
+        if display is not None:
+            return " ".join(item.text or "" for item in display.findall("display-text"))
+        return node.findtext(tag, "")
+
+    long_names = []
+    short_names = []
+    for node in root.findall("./part-list/score-part"):
+        full = name(node, "part-name")
+        if full != "MusicXML Part":
+            long_names.append(full)
+        short_names.append(name(node, "part-abbreviation"))
+    for node in root.findall("./part-list/part-group"):
+        long_names.append(name(node, "group-name"))
+        short_names.append(name(node, "group-abbreviation"))
+    for node in root.findall("./part/measure/print"):
+        long_names.append(name(node, "part-name"))
+        short_names.append(name(node, "part-abbreviation"))
+
+    def positive(value, default=0.0):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) and number > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    scaling = (positive(root.findtext("./defaults/scaling/millimeters"), 7.0)
+               / positive(root.findtext("./defaults/scaling/tenths"), 40.0))
+    margin_path = "system-layout/system-margins/left-margin"
+    default_indent = positive(root.findtext("./defaults/" + margin_path))
+    first_indent = later_indent = default_indent
+    for part in root.findall("part"):
+        for index, measure in enumerate(part.findall("measure")):
+            for item in measure.findall("print"):
+                value = positive(item.findtext(margin_path))
+                if index == 0:
+                    first_indent = max(first_indent, value)
+                else:
+                    later_indent = max(later_indent, value)
+
+    def scheme_names(names):
+        # MusicXML is data, never executable Scheme; quote each independently.
+        lines = sorted({line for label in names for line in label.splitlines() if line.strip()})
+        return "'(" + " ".join(json.dumps(line, ensure_ascii=False) for line in lines) + ")"
+
+    return (
+        "#(define score-long-names " + scheme_names(long_names) + ")\n"
+        "#(define score-short-names " + scheme_names(short_names) + ")\n"
+        f"#(define score-first-imported-indent {first_indent * scaling})\n"
+        f"#(define score-later-imported-indent {later_indent * scaling})\n"
+        + r"""
+#(define score-paper (ly:parser-lookup '$defaultpaper))
+#(define (score-number symbol fallback)
+   (let ((value (ly:output-def-lookup score-paper symbol fallback)))
+     (if (number? value) value fallback)))
+#(define score-text-props (ly:output-def-lookup score-paper 'text-font-defaults))
+#(define score-scale (score-number 'output-scale 1))
+#(define (score-label-width text)
+   (interval-length
+     (ly:stencil-extent
+       (ly:text-interface::interpret-markup score-paper (list score-text-props) text) X)))
+#(define (score-label-indent names)
+   (if (null? names) 0
+       ;; InstrumentName.padding is .3 staff spaces; allow one further space
+       ;; for a system delimiter and rounding near the printable boundary.
+       (* score-scale (+ 1.3 (apply max (map score-label-width names))))))
+#(define score-left-default (score-number 'left-margin-default 10))
+#(define score-right-default (score-number 'right-margin-default 10))
+#(define score-page-width (score-number 'paper-width 210))
+#(define score-left (score-number 'left-margin score-left-default))
+#(define score-right (score-number 'right-margin score-right-default))
+#(define score-line-width (score-number 'line-width (- score-page-width score-left score-right)))
+% Imported margins can be extremely small. Reserve standard margin room
+% inside the line, including on later systems (e.g. for bar numbers).
+#(define score-margin-extra (max 0 (- score-left-default score-left)))
+#(define score-first-indent
+   (max (score-number 'indent 0) score-first-imported-indent
+        (+ score-margin-extra (score-label-indent score-long-names))))
+#(define score-later-indent
+   (max (score-number 'short-indent 0) score-later-imported-indent
+        (+ score-margin-extra (score-label-indent score-short-names))))
+#(if (>= (max score-first-indent score-later-indent) score-line-width)
+     (ly:error "Instrument label or imported indent leaves no room for music. Use shorter labels or a wider page."))
+\paper {
+  indent = #score-first-indent
+  short-indent = #score-later-indent
+}
+"""
+    )
+
+
+def _engraving_source(
+    xml: str,
+    folder: Path,
+    font_profile: FontProfile = "default",
+    music_font: MusicFont = "default",
+) -> Path:
     # Never accept executable LilyPond/Scheme supplied by a caller.
     root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
     if root.tag != "score-partwise":
         raise ValueError("Expected uncompressed partwise MusicXML.")
+    selected = os.environ.get("SCORE_MUSIC_FONT", "profondo") if music_font == "default" else music_font
+    if selected not in MUSIC_FONTS:
+        raise ValueError("Unsupported notation font. Choose profondo or emmentaler.")
+    roman, sans = FONT_PROFILES[font_profile]
     input_path = folder / "input.musicxml"
     source = folder / "score.ly"
     input_path.write_bytes(ElementTree.tostring(root, encoding="utf-8", xml_declaration=True))
     _run(["musicxml2ly", "-o", source.name, input_path.name], folder)
-    if font_profile != "default":
-        family = FONT_PROFILES[font_profile]
-        # The value is chosen from a fixed installed-font table, not arbitrary Scheme.
-        style = '\\paper { #(define fonts (set-global-fonts #:roman "' + family + '" #:sans "' + family + '")) }\n'
-        text = source.read_text(encoding="utf-8")
-        # Place paper defaults before music blocks (after the version declaration).
-        lines = text.splitlines(keepends=True)
-        pos = next((i + 1 for i, line in enumerate(lines) if line.lstrip().startswith("\\version")), 0)
-        lines.insert(pos, style)
-        source.write_text("".join(lines), encoding="utf-8")
+
+    # These values come from fixed tables, not executable user input.
+    style = ""
+    if selected == "profondo":
+        # A missing notation font should fail explicitly rather than render
+        # a different face. Each optical design size must be installed.
+        style += r"""
+#(for-each
+  (lambda (size)
+    (if (not (ly:find-file (format #f "profondo-~a.otf" size)))
+        (ly:error "Profondo notation font is not installed. See the font installation instructions."))
+    (if (and (eq? (ly:get-option 'backend) 'svg)
+             (not (ly:find-file (format #f "profondo-~a.svg" size))))
+        (ly:error "Profondo SVG fonts are not installed. See the font installation instructions.")))
+  '(11 13 14 16 18 20 23 26 brace))
+"""
+    style += (
+        '\\paper { #(define fonts (set-global-fonts '
+        f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}")) }}\n'
+    )
+    style += _instrument_indent_style(root)
+    # musicxml2ly may emit set-global-staff-size after its version line,
+    # resetting a font tree applied there. Apply the override after those
+    # declarations and immediately before the generated score instead.
+    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    pos = next((i for i, line in enumerate(lines) if line.lstrip().startswith("\\score {")), None)
+    if pos is None:
+        raise ValueError("Cannot locate the generated LilyPond score for font selection.")
+    lines.insert(pos, style)
+    source.write_text("".join(lines), encoding="utf-8")
     return source
 
 
@@ -140,14 +271,17 @@ def render_score(
     musicxml: str,
     format: Literal["pdf", "png", "svg"] = "pdf",
     font_profile: FontProfile = "default",
+    music_font: MusicFont = "default",
 ) -> CallToolResult:
     """Engrave a partwise MusicXML score with LilyPond. Displays score pages inline in MCP Apps hosts.
     Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
-    font_profile controls text fonts; notation glyphs use Emmentaler. Use PNG for visual checking.
+    font_profile selects text fonts for chords and lyrics (default DejaVu Serif).
+    music_font selects notation glyphs (default Profondo; Emmentaler remains selectable).
+    Use PNG for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:
         directory = Path(tmp)
-        source = _engraving_source(musicxml, directory, font_profile)
+        source = _engraving_source(musicxml, directory, font_profile, music_font)
         _run(["lilypond", "-dno-point-and-click", f"--{format}", "-o", "score", source.name], directory)
         def pages(ext: str) -> list[Path]:
             return sorted(directory.glob(f"score*.{ext}"), key=lambda p: (
