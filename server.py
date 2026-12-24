@@ -23,11 +23,17 @@ FORMAT_MIME = {
     "mid": "audio/midi",
 }
 PREVIEW_URI = "ui://sheet-music/preview-v1.html"
-FontProfile = Literal["default", "serif", "sans"]
-FONT_PROFILES: dict[str, str] = {
-    "serif": "DejaVu Serif",
-    "sans": "Liberation Sans",
+FontProfile = Literal["default", "serif", "sans", "classic"]
+MusicFont = Literal["default", "emmentaler", "profondo"]
+# Roman is used for lyrics, sans for chord symbols. Keep the previous
+# mixed default as an explicit choice.
+FONT_PROFILES: dict[str, tuple[str, str]] = {
+    "default": ("DejaVu Serif", "DejaVu Serif"),
+    "serif": ("DejaVu Serif", "DejaVu Serif"),
+    "sans": ("Liberation Sans", "Liberation Sans"),
+    "classic": ("C059", "Nimbus Sans"),
 }
+MUSIC_FONTS = frozenset(("emmentaler", "profondo"))
 
 mcp = FastMCP(
     "Sheet Music",
@@ -108,25 +114,53 @@ def _run(args: list[str], folder: Path) -> None:
         raise ValueError(f"{args[0]} failed: {result.stderr[-2000:]}")
 
 
-def _engraving_source(xml: str, folder: Path, font_profile: FontProfile = "default") -> Path:
+def _engraving_source(
+    xml: str,
+    folder: Path,
+    font_profile: FontProfile = "default",
+    music_font: MusicFont = "default",
+) -> Path:
     # Never accept executable LilyPond/Scheme supplied by a caller.
     root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
     if root.tag != "score-partwise":
         raise ValueError("Expected uncompressed partwise MusicXML.")
+    selected = os.environ.get("SCORE_MUSIC_FONT", "profondo") if music_font == "default" else music_font
+    if selected not in MUSIC_FONTS:
+        raise ValueError("Unsupported notation font. Choose profondo or emmentaler.")
+    roman, sans = FONT_PROFILES[font_profile]
     input_path = folder / "input.musicxml"
     source = folder / "score.ly"
     input_path.write_bytes(ElementTree.tostring(root, encoding="utf-8", xml_declaration=True))
     _run(["musicxml2ly", "-o", source.name, input_path.name], folder)
-    if font_profile != "default":
-        family = FONT_PROFILES[font_profile]
-        # The value is chosen from a fixed installed-font table, not arbitrary Scheme.
-        style = '\\paper { #(define fonts (set-global-fonts #:roman "' + family + '" #:sans "' + family + '")) }\n'
-        text = source.read_text(encoding="utf-8")
-        # Place paper defaults before music blocks (after the version declaration).
-        lines = text.splitlines(keepends=True)
-        pos = next((i + 1 for i, line in enumerate(lines) if line.lstrip().startswith("\\version")), 0)
-        lines.insert(pos, style)
-        source.write_text("".join(lines), encoding="utf-8")
+
+    # These values come from fixed tables, not executable user input.
+    style = ""
+    if selected == "profondo":
+        # A missing notation font should fail explicitly rather than render
+        # a different face. Each optical design size must be installed.
+        style += r"""
+#(for-each
+  (lambda (size)
+    (if (not (ly:find-file (format #f "profondo-~a.otf" size)))
+        (ly:error "Profondo notation font is not installed. See the font installation instructions."))
+    (if (and (eq? (ly:get-option 'backend) 'svg)
+             (not (ly:find-file (format #f "profondo-~a.svg" size))))
+        (ly:error "Profondo SVG fonts are not installed. See the font installation instructions.")))
+  '(11 13 14 16 18 20 23 26 brace))
+"""
+    style += (
+        '\\paper { #(define fonts (set-global-fonts '
+        f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}")) }}\n'
+    )
+    # musicxml2ly may emit set-global-staff-size after its version line,
+    # resetting a font tree applied there. Apply the override after those
+    # declarations and immediately before the generated score instead.
+    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    pos = next((i for i, line in enumerate(lines) if line.lstrip().startswith("\\score {")), None)
+    if pos is None:
+        raise ValueError("Cannot locate the generated LilyPond score for font selection.")
+    lines.insert(pos, style)
+    source.write_text("".join(lines), encoding="utf-8")
     return source
 
 
@@ -140,14 +174,17 @@ def render_score(
     musicxml: str,
     format: Literal["pdf", "png", "svg"] = "pdf",
     font_profile: FontProfile = "default",
+    music_font: MusicFont = "default",
 ) -> CallToolResult:
     """Engrave a partwise MusicXML score with LilyPond. Displays score pages inline in MCP Apps hosts.
     Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
-    font_profile controls text fonts; notation glyphs use Emmentaler. Use PNG for visual checking.
+    font_profile selects text fonts for chords and lyrics (default DejaVu Serif).
+    music_font selects notation glyphs (default Profondo; Emmentaler remains selectable).
+    Use PNG for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:
         directory = Path(tmp)
-        source = _engraving_source(musicxml, directory, font_profile)
+        source = _engraving_source(musicxml, directory, font_profile, music_font)
         _run(["lilypond", "-dno-point-and-click", f"--{format}", "-o", "score", source.name], directory)
         def pages(ext: str) -> list[Path]:
             return sorted(directory.glob(f"score*.{ext}"), key=lambda p: (
