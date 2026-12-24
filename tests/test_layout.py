@@ -81,10 +81,15 @@ class LabelLayoutTest(unittest.TestCase):
         ET.SubElement(group, "group-symbol").text = "brace"
         parts.insert(0, group)
         parts.append(ET.Element("part-group", type="stop", number="1"))
-        for part, name in zip(parts.findall("score-part"), ("Trumpet in Bb", "Long second staff name")):
+        for part, name in zip(parts.findall("score-part"), ("Trumpet in Bb", "Long second instrument name")):
             part.find("part-name").text = name
         narrow(root)
-        self.assert_pdf_names(root, "Full ensemble", "Trumpet in Bb", "Long second staff name")
+        self.assert_pdf_names(root, "Full ensemble", "Trumpet in Bb", "Long second instrument name")
+        # Also verify the original ff-ligature label in the SVG, which
+        # preserves text. Some Ghostscript versions map ff to U+00FB.
+        parts.findall("score-part")[1].find("part-name").text = "Long second staff name"
+        labels = svg_labels(server.render_score(xml(root), "svg"))
+        self.assertIn("Long second staff name", labels)
 
     def test_imported_wider_system_indent(self):
         root = ET.fromstring(chord_fixture())
