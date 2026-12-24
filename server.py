@@ -236,7 +236,7 @@ def _uses_standard_staff_size(root) -> bool:
     return math.isclose(ratio, 7 / 40, rel_tol=1e-9)
 
 
-def _apply_engraving_defaults(lines: list[str], root, staff_size: float | None) -> None:
+def _suppress_engine_tagline(lines: list[str]) -> None:
     # Put the tagline setting first in the converter's header, so any
     # explicitly supplied tagline later in that header takes precedence.
     # Existing copyright, credits and other fields stay untouched.
@@ -245,27 +245,25 @@ def _apply_engraving_defaults(lines: list[str], root, staff_size: float | None) 
         lines.insert(header + 1, "    tagline = ##f\n")
     else:
         lines.insert(1, "\\header { tagline = ##f }\n")
-    if staff_size is not None or not _uses_standard_staff_size(root):
-        return
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith("#(set-global-staff-size "):
-            lines[i] = "#(set-global-staff-size 22)\n"
-            return
-    # If the XML had no scaling the converter may omit the staff-size
-    # declaration entirely. Set it before paper/layout and font selection.
-    first_layout = next((i for i, line in enumerate(lines)
-                         if line.lstrip().startswith(("\\paper {", "\\layout {", "\\score {"))), len(lines))
-    lines.insert(first_layout, "#(set-global-staff-size 22)\n")
 
 
-def _explicit_staff_size_style(staff_size: float | None) -> str:
+def _staff_size_style(root, staff_size: float | None) -> str:
+    # Keep the source's own text scale before overriding the music staff.
+    # Standard scores retain 20pt-equivalent text at any staff size.
+    style = r"""
+#(define score-text-factor
+   (/ (ly:output-def-lookup (ly:parser-lookup '$defaultpaper) 'staff-height)
+      (* 20 (ly:output-def-lookup (ly:parser-lookup '$defaultpaper) 'pt))))
+"""
     if staff_size is None:
-        return ""
+        if not _uses_standard_staff_size(root):
+            return style
+        staff_size = 24
     if not math.isfinite(staff_size) or staff_size <= 0:
         raise ValueError("staff_size must be a finite positive number of points.")
     # The converter has already declared paper dimensions and margins.
     # Check the actual printable page before requesting a larger font tree.
-    return f"""
+    return style + f"""
 #(let* ((paper (ly:parser-lookup '$defaultpaper))
         (numeric (lambda (name fallback)
                    (let ((value (ly:output-def-lookup paper name fallback)))
@@ -301,7 +299,7 @@ def _engraving_source(
     _run(["musicxml2ly", "-o", source.name, input_path.name], folder)
 
     # These values come from fixed tables, not executable user input.
-    style = _explicit_staff_size_style(staff_size)
+    style = _staff_size_style(root, staff_size)
     if selected == "profondo":
         # A missing notation font should fail explicitly rather than render
         # a different face. Each optical design size must be installed.
@@ -315,18 +313,32 @@ def _engraving_source(
         (ly:error "Profondo SVG fonts are not installed. See the font installation instructions.")))
   '(11 13 14 16 18 20 23 26 brace))
 """
-    style += (
-        '\\paper { #(define fonts (set-global-fonts '
-        f'#:music "{selected}" #:brace "{selected}" #:roman "{roman}" #:sans "{sans}" '
-        "#:factor (/ (ly:output-def-lookup (ly:parser-lookup '$defaultpaper) 'staff-height) "
-        "(* 20 pt)))) }\n"
-    )
+    # LilyPond's stock set-global-fonts uses one factor for all roles.
+    # Use the same font-tree construction in the pinned 2.24 engraver
+    # (the constructor is module-private), giving music and Pango text
+    # independent factors so enlarging the staff does not enlarge lyrics.
+    style += f"""
+\\paper {{
+  #(define fonts
+     (let ((tree ((@@ (lily) make-font-tree-node) 'font-encoding 'fetaMusic))
+           (music-factor (/ (ly:output-def-lookup (ly:parser-lookup '$defaultpaper) 'staff-height)
+                            (* 20 pt))))
+       (add-music-fonts tree 'feta "{selected}" "{selected}" feta-design-size-mapping music-factor)
+       (add-pango-fonts tree 'roman "{roman}" score-text-factor)
+       (add-pango-fonts tree 'sans "{sans}" score-text-factor)
+       (add-pango-fonts tree 'typewriter
+          (if (eq? (ly:get-option 'backend) 'svg) "monospace" "LilyPond Monospace")
+          score-text-factor)
+       tree))
+  text-font-size = #(* 11 score-text-factor)
+}}
+"""
     style += _instrument_indent_style(root)
     # musicxml2ly may emit set-global-staff-size after its version line,
     # resetting a font tree applied there. Apply the override after those
     # declarations and immediately before the generated score instead.
     lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
-    _apply_engraving_defaults(lines, root, staff_size)
+    _suppress_engine_tagline(lines)
     pos = next((i for i, line in enumerate(lines) if line.lstrip().startswith("\\score {")), None)
     if pos is None:
         raise ValueError("Cannot locate the generated LilyPond score for font selection.")
@@ -352,8 +364,8 @@ def render_score(
     Returns the requested PDF, PNG or SVG files. Never invent a sandbox path for these files.
     font_profile selects text fonts for chords and lyrics (default DejaVu Serif).
     music_font selects notation glyphs (default Profondo; Emmentaler remains selectable).
-    staff_size optionally overrides engraving staff height in points (22 by default,
-    or the source's nonstandard MusicXML scaling when omitted).
+    staff_size optionally overrides engraving staff height in points (24 by default,
+    or the source's nonstandard MusicXML scaling when omitted). Text sizing is retained.
     PNG and inline raster previews default to 240 DPI for visual checking.
     """
     with TemporaryDirectory(prefix="engrave-") as tmp:

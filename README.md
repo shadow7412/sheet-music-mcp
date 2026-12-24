@@ -94,8 +94,12 @@ PNG downloads and inline previews of PDF/SVG are rendered directly at 240 DPI
 Set `SCORE_PNG_DPI` to a positive integer to trade raster detail against
 image payload size without changing the music or page layout.
 
-Default engraving uses a 22-point staff (including scores with MusicXML's
+Default engraving uses a 24-point staff (including scores with MusicXML's
 conventional 7 mm / 40 tenths scaling). Nonstandard MusicXML scaling remains
-authoritative unless the optional MCP render_score staff_size (in points)\nis supplied to intentionally override them. Page dimensions and imported margins do not change; LilyPond
-reflows the music as needed. The default engine-generated engraving tagline is
-omitted, while supplied copyright, credits and other header fields are kept.
+authoritative unless the optional MCP `render_score` parameter `staff_size`
+(in points) is supplied to intentionally override it. This changes staff
+spacing and notation glyphs, not source text sizing; ordinary lyrics, chord
+names and instrument labels retain their 20-point-equivalent size. Page
+dimensions and imported margins do not change; LilyPond reflows music as
+needed. The default engine-generated engraving tagline is omitted, while
+supplied copyright, credits and other header fields are kept.
